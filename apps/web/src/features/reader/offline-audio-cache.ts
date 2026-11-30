@@ -3,12 +3,15 @@ import type { ChapterAudioOfflinePlan, ReaderAudioBlockParagraph } from "../../a
 type OfflineAudioManifest = {
   blockKeys: string[];
   bookId: string;
+  bookTitle?: string;
   chapterId: string;
   createdAt: string;
   endSequenceNumber: number;
   globalTrackOffset?: number;
   globalTrackTotal?: number;
   globalTrackVersion?: number;
+  ownerId?: string;
+  startSequenceNumber?: number;
   title: string;
   totalBlockCount: number;
   updatedAt: string;
@@ -35,10 +38,17 @@ export type OfflineChapterAudioExport = {
 };
 
 const DATABASE_NAME = "lector-reader-audio-offline";
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 const MANIFEST_STORE = "manifests";
 const BLOCK_STORE = "blocks";
 const REVISION_STORE = "revisions";
+const COVER_STORE = "covers";
+
+type OfflineBookCover = { key: string; bookId: string; blob: Blob | null };
+
+function coverKey(ownerId: string, bookId: string) {
+  return `${encodeURIComponent(ownerId)}|${bookId}`;
+}
 
 export class OfflineAudioRevisionError extends Error {
   readonly code = "OFFLINE_AUDIO_STALE_REVISION";
@@ -53,12 +63,13 @@ export function isOfflineAudioRevisionError(error: unknown): error is OfflineAud
   return error instanceof Error && "code" in error && error.code === "OFFLINE_AUDIO_STALE_REVISION";
 }
 
-function createManifestKey(bookId: string, chapterId: string, voiceModel: string) {
-  return `${bookId}|${chapterId}|${voiceModel}`;
+function createManifestKey(bookId: string, chapterId: string, voiceModel: string, ownerId?: string) {
+  const key = `${bookId}|${chapterId}|${voiceModel}`;
+  return ownerId ? `${encodeURIComponent(ownerId)}|${key}` : key;
 }
 
-function createBlockKey(bookId: string, chapterId: string, voiceModel: string, startSequenceNumber: number, paragraphCount: number) {
-  return `${createManifestKey(bookId, chapterId, voiceModel)}|${startSequenceNumber}|${paragraphCount}`;
+function createBlockKey(manifestKey: string, startSequenceNumber: number, paragraphCount: number) {
+  return `${manifestKey}|${startSequenceNumber}|${paragraphCount}`;
 }
 
 function openDatabase() {
@@ -78,6 +89,9 @@ function openDatabase() {
       }
       if (!database.objectStoreNames.contains(REVISION_STORE)) {
         database.createObjectStore(REVISION_STORE, { keyPath: "bookId" });
+      }
+      if (!database.objectStoreNames.contains(COVER_STORE)) {
+        database.createObjectStore(COVER_STORE, { keyPath: "key" });
       }
     };
     request.onerror = () => reject(request.error ?? new Error("No se pudo abrir el almacenamiento offline."));
@@ -150,7 +164,7 @@ export async function invalidateOfflineBookAudioIfChanged(bookId: string, conten
   contentRevision = normalizeContentRevision(contentRevision);
   const database = await openDatabase();
   try {
-    const transaction = database.transaction([MANIFEST_STORE, BLOCK_STORE, REVISION_STORE], "readwrite");
+    const transaction = database.transaction([MANIFEST_STORE, BLOCK_STORE, REVISION_STORE, COVER_STORE], "readwrite");
     const completion = transactionDone(transaction);
     let staleRevision = false;
     const revisions = transaction.objectStore(REVISION_STORE);
@@ -171,7 +185,7 @@ export async function invalidateOfflineBookAudioIfChanged(bookId: string, conten
 
       // A missing stored revision also invalidates legacy audio. Scan blocks independently
       // so orphaned downloads cannot survive a content change.
-      for (const storeName of [MANIFEST_STORE, BLOCK_STORE]) {
+      for (const storeName of [MANIFEST_STORE, BLOCK_STORE, COVER_STORE]) {
         const cursorRequest = transaction.objectStore(storeName).openCursor();
         cursorRequest.onsuccess = () => {
           const cursor = cursorRequest.result;
@@ -201,13 +215,15 @@ export async function saveChapterAudioBlock(
   bookId: string,
   plan: ChapterAudioOfflinePlan,
   block: OfflineAudioBlockPlayback,
-  expectedRevision?: string
+  expectedRevision?: string,
+  owner?: { userId: string; bookTitle: string }
 ) {
   const database = await openDatabase();
   try {
     const now = new Date().toISOString();
-    const manifestKey = createManifestKey(bookId, plan.chapterId, plan.voiceModel);
-    const blockKey = createBlockKey(bookId, plan.chapterId, plan.voiceModel, block.startSequenceNumber, block.paragraphCount);
+    const manifestKey = createManifestKey(bookId, plan.chapterId, plan.voiceModel, owner?.userId);
+    const blockKey = createBlockKey(manifestKey, block.startSequenceNumber, block.paragraphCount);
+    const plannedSuffixes = plan.blocks.map((entry) => `|${entry.startSequenceNumber}|${entry.paragraphCount}`);
     const transaction = database.transaction([MANIFEST_STORE, BLOCK_STORE, REVISION_STORE], "readwrite");
     const completion = transactionDone(transaction);
     const manifestStore = transaction.objectStore(MANIFEST_STORE);
@@ -226,9 +242,23 @@ export async function saveChapterAudioBlock(
         const existingManifest = manifestRequest.result;
         const blockKeys = new Set(existingManifest?.blockKeys ?? []);
         blockKeys.add(blockKey);
+        const legacyKey = createManifestKey(bookId, plan.chapterId, plan.voiceModel);
+        const replacedLegacyBlock = createBlockKey(legacyKey, block.startSequenceNumber, block.paragraphCount);
+        if (owner && blockKeys.delete(replacedLegacyBlock)) {
+          transaction.objectStore(BLOCK_STORE).delete(replacedLegacyBlock);
+        }
         manifestStore.put({
-          blockKeys: Array.from(blockKeys),
+          blockKeys: owner ? plannedSuffixes.flatMap((suffix) => {
+            if (blockKeys.has(manifestKey + suffix)) return [manifestKey + suffix];
+            if (blockKeys.has(legacyKey + suffix)) return [legacyKey + suffix];
+            return [];
+          }) : Array.from(blockKeys),
           bookId,
+          ...(owner ? {
+            bookTitle: owner.bookTitle,
+            ownerId: owner.userId,
+            startSequenceNumber: plan.blocks[0]?.startSequenceNumber
+          } : {}),
           chapterId: plan.chapterId,
           createdAt: existingManifest?.createdAt ?? now,
           endSequenceNumber: plan.endSequenceNumber,
@@ -267,14 +297,14 @@ export async function saveChapterAudioBlock(
   }
 }
 
-export async function loadOfflineAudioBlockContaining(bookId: string, voiceModel: string, sequenceNumber: number) {
+export async function loadOfflineAudioBlockContaining(bookId: string, voiceModel: string, sequenceNumber: number, ownerId?: string) {
   const database = await openDatabase();
   try {
     const manifests = await requestResult<Array<OfflineAudioManifest & { key: string }>>(
       database.transaction([MANIFEST_STORE], "readonly").objectStore(MANIFEST_STORE).getAll()
     );
     for (const manifest of manifests) {
-      if (manifest.bookId !== bookId || manifest.voiceModel !== voiceModel) {
+      if (manifest.ownerId !== ownerId || manifest.bookId !== bookId || manifest.voiceModel !== voiceModel) {
         continue;
       }
 
@@ -305,10 +335,10 @@ export async function loadOfflineAudioBlockContaining(bookId: string, voiceModel
   }
 }
 
-export async function getOfflineChapterAudioStatus(bookId: string, chapterId: string, voiceModel: string) {
+export async function getOfflineChapterAudioStatus(bookId: string, chapterId: string, voiceModel: string, ownerId?: string) {
   const database = await openDatabase();
   try {
-    const manifestKey = createManifestKey(bookId, chapterId, voiceModel);
+    const manifestKey = createManifestKey(bookId, chapterId, voiceModel, ownerId);
     const transaction = database.transaction([MANIFEST_STORE], "readonly");
     const manifest = await requestResult<OfflineAudioManifest & { key: string } | undefined>(transaction.objectStore(MANIFEST_STORE).get(manifestKey));
     return manifest ? { blockCount: manifest.blockKeys.length, isComplete: manifest.blockKeys.length >= manifest.totalBlockCount, totalBlockCount: manifest.totalBlockCount, updatedAt: manifest.updatedAt } : null;
@@ -317,10 +347,10 @@ export async function getOfflineChapterAudioStatus(bookId: string, chapterId: st
   }
 }
 
-export async function loadOfflineChapterAudioExport(bookId: string, chapterId: string, voiceModel: string): Promise<OfflineChapterAudioExport | null> {
+export async function loadOfflineChapterAudioExport(bookId: string, chapterId: string, voiceModel: string, ownerId?: string): Promise<OfflineChapterAudioExport | null> {
   const database = await openDatabase();
   try {
-    const manifestKey = createManifestKey(bookId, chapterId, voiceModel);
+    const manifestKey = createManifestKey(bookId, chapterId, voiceModel, ownerId);
     const manifest = await requestResult<OfflineAudioManifest & { key: string } | undefined>(
       database.transaction([MANIFEST_STORE], "readonly").objectStore(MANIFEST_STORE).get(manifestKey)
     );
@@ -352,6 +382,190 @@ export async function loadOfflineChapterAudioExport(bookId: string, chapterId: s
       blocks,
       manifest
     };
+  } finally {
+    database.close();
+  }
+}
+
+type StoredManifest = OfflineAudioManifest & { key: string };
+
+export type DownloadedChapter = {
+  key: string;
+  bookId: string;
+  bookTitle: string;
+  title: string;
+  voiceModel: string;
+  startSequenceNumber: number;
+  blockCount: number;
+  updatedAt: string;
+};
+
+function hasAllBlockKeys(manifest: StoredManifest) {
+  return manifest.totalBlockCount > 0 && manifest.blockKeys.length === manifest.totalBlockCount
+    && new Set(manifest.blockKeys).size === manifest.totalBlockCount;
+}
+
+export async function listDownloadedChapters(ownerId: string): Promise<DownloadedChapter[]> {
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction([MANIFEST_STORE, BLOCK_STORE], "readonly");
+    const store = transaction.objectStore(BLOCK_STORE);
+    const manifests = await requestResult<StoredManifest[]>(transaction.objectStore(MANIFEST_STORE).getAll());
+    const chapters = await Promise.all(manifests.flatMap((manifest) => {
+      if (manifest.ownerId !== ownerId || manifest.startSequenceNumber === undefined || !hasAllBlockKeys(manifest)) return [];
+      const { bookId, bookTitle, key, startSequenceNumber, title, totalBlockCount: blockCount, updatedAt, voiceModel } = manifest;
+      return [Promise.all(manifest.blockKeys.map((blockKey) => requestResult(store.getKey(blockKey))))
+        .then((keys) => keys.every((storedKey) => storedKey !== undefined)
+          ? [{ bookId, bookTitle: bookTitle || "Libro sin título", key, startSequenceNumber, title, blockCount, updatedAt, voiceModel }]
+          : [])];
+    }));
+    return chapters.flat().sort((left, right) => left.bookTitle.localeCompare(right.bookTitle, "es")
+      || left.bookId.localeCompare(right.bookId) || left.startSequenceNumber - right.startSequenceNumber
+      || left.voiceModel.localeCompare(right.voiceModel));
+  } finally {
+    database.close();
+  }
+}
+
+export async function loadDownloadedChapterTrack(ownerId: string, chapter: DownloadedChapter, index: number) {
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction([MANIFEST_STORE, BLOCK_STORE], "readonly");
+    const manifest = await requestResult<StoredManifest | undefined>(transaction.objectStore(MANIFEST_STORE).get(chapter.key));
+    if (manifest?.ownerId !== ownerId || manifest.updatedAt !== chapter.updatedAt || !hasAllBlockKeys(manifest)) return null;
+    const blockKey = manifest.blockKeys[index];
+    if (!blockKey) return null;
+    const block = await requestResult<OfflineAudioBlock | undefined>(transaction.objectStore(BLOCK_STORE).get(blockKey));
+    return block?.blob.size ? { blob: block.blob, nextSequenceNumber: block.nextSequenceNumber ?? null } : null;
+  } finally {
+    database.close();
+  }
+}
+
+export async function loadDownloadedBookCover(ownerId: string, bookId: string) {
+  const database = await openDatabase();
+  try {
+    const cover = await requestResult<OfflineBookCover | undefined>(
+      database.transaction(COVER_STORE).objectStore(COVER_STORE).get(coverKey(ownerId, bookId))
+    );
+    return cover?.blob;
+  } finally {
+    database.close();
+  }
+}
+
+export async function saveDownloadedBookCover(ownerId: string, bookId: string, blob: Blob | null, canSave: () => boolean) {
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction([MANIFEST_STORE, COVER_STORE], "readwrite");
+    const done = transactionDone(transaction);
+    try {
+      const entries = await requestResult<StoredManifest[]>(transaction.objectStore(MANIFEST_STORE).getAll());
+      if (!canSave() || !entries.some((entry) => entry.ownerId === ownerId && entry.bookId === bookId)) return false;
+      const store = transaction.objectStore(COVER_STORE);
+      const key = coverKey(ownerId, bookId);
+      const existing = await requestResult<OfflineBookCover | undefined>(store.get(key));
+      if (!canSave()) return false;
+      if (!existing?.blob || blob) store.put({ key, bookId, blob } satisfies OfflineBookCover);
+      return true;
+    } finally {
+      await done;
+    }
+  } finally {
+    database.close();
+  }
+}
+
+export async function deleteDownloadedChapter(ownerId: string, chapter: DownloadedChapter) {
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction([MANIFEST_STORE, BLOCK_STORE, COVER_STORE], "readwrite");
+    const done = transactionDone(transaction);
+    try {
+      const manifests = transaction.objectStore(MANIFEST_STORE);
+      const entry = await requestResult<StoredManifest | undefined>(manifests.get(chapter.key));
+      if (entry?.ownerId !== ownerId || entry.updatedAt !== chapter.updatedAt) return false;
+      const blocks = transaction.objectStore(BLOCK_STORE);
+      const [entries, keys] = await Promise.all([
+        requestResult<StoredManifest[]>(manifests.getAll()), requestResult(blocks.getAllKeys())
+      ]);
+      const blockKeys = new Set(entry.blockKeys);
+      // Include orphaned blocks from prior download attempts; adopted blocks
+      // have legacy keys and are included explicitly through the manifest.
+      for (const key of keys) {
+        if (typeof key === "string" && key.startsWith(`${entry.key}|`)) blockKeys.add(key);
+      }
+      for (const key of blockKeys) blocks.delete(key);
+      manifests.delete(entry.key);
+      if (!entries.some((other) => other.key !== entry.key && other.ownerId === ownerId && other.bookId === entry.bookId)) {
+        transaction.objectStore(COVER_STORE).delete(coverKey(ownerId, entry.bookId));
+      }
+      return true;
+    } finally {
+      await done;
+    }
+  } finally {
+    database.close();
+  }
+}
+
+export async function listUnassignedDownloadBooks() {
+  const database = await openDatabase();
+  try {
+    const manifests = await requestResult<StoredManifest[]>(database.transaction(MANIFEST_STORE).objectStore(MANIFEST_STORE).getAll());
+    return [...new Set(manifests.filter((manifest) => !manifest.ownerId && hasAllBlockKeys(manifest)).map((manifest) => manifest.bookId))];
+  } finally {
+    database.close();
+  }
+}
+
+// Called only for a book in the authenticated account's fresh library. Adopt the legacy copy once,
+// and only if its revision still matches. Leave existing account downloads alone.
+export async function adoptUnassignedDownloads(
+  ownerId: string,
+  book: { bookId: string; title: string; updatedAt?: string | null },
+  stillAuthorized: () => boolean
+) {
+  if (!book.updatedAt) return;
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction([MANIFEST_STORE, BLOCK_STORE, REVISION_STORE], "readwrite");
+    const done = transactionDone(transaction);
+    const manifests = transaction.objectStore(MANIFEST_STORE);
+    const blocks = transaction.objectStore(BLOCK_STORE);
+    try {
+      const [revision, entries] = await Promise.all([
+        requestResult<{ contentRevision: string } | undefined>(transaction.objectStore(REVISION_STORE).get(book.bookId)),
+        requestResult<StoredManifest[]>(manifests.getAll())
+      ]);
+      if (revision && normalizeContentRevision(revision.contentRevision) === normalizeContentRevision(book.updatedAt)) {
+        await Promise.all(entries.filter((entry) => entry.bookId === book.bookId && !entry.ownerId && hasAllBlockKeys(entry)).map(async (entry) => {
+          const key = createManifestKey(entry.bookId, entry.chapterId, entry.voiceModel, ownerId);
+          const ordered = entry.blockKeys.map((blockKey) => {
+            const suffix = blockKey.startsWith(`${entry.key}|`) && blockKey.slice(entry.key.length + 1);
+            const match = suffix && /^(\d+)\|[1-9]\d*$/u.exec(suffix);
+            return { blockKey, start: match ? Number(match[1]) : 0 };
+          }).sort((left, right) => left.start - right.start);
+          if (ordered.some((block, index) => !block.start || block.start > entry.endSequenceNumber
+            || ordered[index - 1]?.start === block.start)) return;
+          const [current, savedKeys] = await Promise.all([
+            requestResult<StoredManifest | undefined>(manifests.get(key)),
+            Promise.all(ordered.map(({ blockKey }) => requestResult(blocks.getKey(blockKey))))
+          ]);
+          if (!stillAuthorized() || (current && hasAllBlockKeys(current))
+            || savedKeys.some((storedKey) => storedKey === undefined)) return;
+          // Keep the existing blob keys; the account-scoped manifest is the only
+          // path to them, so adopting a book does not load or duplicate its audio.
+          manifests.put({
+            ...entry, key, blockKeys: ordered.map(({ blockKey }) => blockKey),
+            bookTitle: book.title, ownerId, startSequenceNumber: ordered[0]!.start
+          });
+          manifests.delete(entry.key);
+        }));
+      }
+    } finally {
+      await done;
+    }
   } finally {
     database.close();
   }

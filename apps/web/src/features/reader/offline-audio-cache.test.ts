@@ -20,7 +20,7 @@ const block = {
 
 async function revisionRecords() {
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("lector-reader-audio-offline", 2);
+    const request = indexedDB.open("lector-reader-audio-offline");
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });

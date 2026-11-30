@@ -2164,6 +2164,231 @@ textarea {
   justify-content: flex-end;
 }
 
+.downloads-page {
+  display: grid;
+  gap: 1.25rem;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: clamp(1rem, 3vw, 2rem);
+}
+
+.downloads-player {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+  background: var(--paper-muted);
+}
+
+.downloads-page h2,
+.downloads-page h3,
+.downloads-page p {
+  margin: 0;
+}
+
+.downloads-page header > * + * {
+  margin-top: 0.45rem;
+}
+
+.downloads-player audio {
+  width: 100%;
+}
+
+.downloads-player-controls,
+.downloads-track-controls,
+.downloads-playback-speed {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.downloads-player-controls {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.downloads-track-controls .secondary-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2.75rem;
+  padding: 0.45rem 0.7rem;
+}
+
+.downloads-track-controls svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.downloads-playback-speed select {
+  width: auto;
+  padding: 0.45rem 0.55rem;
+}
+
+.downloads-continuous {
+  display: flex;
+  align-items: center;
+  justify-self: start;
+  gap: 0.75rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.85rem;
+  background: var(--paper-muted);
+  cursor: pointer;
+}
+
+.downloads-continuous-copy {
+  display: grid;
+  gap: 0.15rem;
+  line-height: 1.35;
+}
+
+.downloads-continuous-copy .subdued {
+  font-size: 0.875rem;
+}
+
+.downloads-switch {
+  position: relative;
+  display: block;
+  flex: 0 0 2.75rem;
+  height: 1.5rem;
+}
+
+.downloads-switch input {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.downloads-switch-track {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--forest-500);
+  border-radius: 999px;
+  background: var(--paper-strong);
+}
+
+.downloads-switch-track::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0.1875rem;
+  inset-inline-start: 0.1875rem;
+  width: 1rem;
+  height: 1rem;
+  border-radius: 50%;
+  background: var(--forest-500);
+}
+
+.downloads-switch input:checked + .downloads-switch-track {
+  background: var(--forest-500);
+}
+
+.downloads-switch input:checked + .downloads-switch-track::before {
+  inset-inline-start: auto;
+  inset-inline-end: 0.1875rem;
+  background: white;
+}
+
+.downloads-switch input:focus-visible + .downloads-switch-track {
+  outline: 2px solid var(--forest-500);
+  outline-offset: 3px;
+}
+
+.downloads-books {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.downloads-book {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.9rem;
+  overflow: hidden;
+}
+
+.downloads-book-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.9rem;
+  align-items: center;
+  padding: 0.8rem;
+  background: var(--paper-muted);
+  overflow-wrap: anywhere;
+}
+
+.downloads-cover {
+  display: grid;
+  place-items: center;
+  width: 3.125rem;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.35rem;
+  background: var(--paper-strong);
+  color: var(--forest-500);
+}
+
+.downloads-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.downloads-cover svg {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+.downloaded-chapters {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.downloaded-chapters li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border-top: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+
+.downloaded-chapter-title span {
+  display: block;
+  font-size: 0.875rem;
+}
+
+.downloaded-chapter-actions {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.downloaded-chapter-actions .secondary-button {
+  display: grid;
+  width: 2.75rem;
+  min-height: 2.75rem;
+  place-items: center;
+  padding: 0;
+}
+
+.downloaded-chapter-actions svg {
+  width: 1.2rem;
+  height: 1.2rem;
+}
+
+.downloaded-chapter-actions .downloaded-chapter-delete {
+  color: var(--danger);
+}
+
 .page-label,
 .paragraph-label,
 .book-spine {

@@ -148,6 +148,8 @@ test("ProtectedShell logout waits for async save and clears session only when co
         "./auth-store": { useAuthStore: (selector: (value: typeof state) => unknown) => selector(state) },
         "./api": {},
         "../hooks/useUnsavedChanges": hooks,
+        "../hooks/useBrowserOnline": { useBrowserOnline: () => true },
+        "../features/downloads/DownloadsPage": {},
         "virtual:pwa-register": {},
         "../components/RabbitMark": { RabbitMark: () => null },
         ...Object.fromEntries(["auth/LoginPage", "ai-settings/AiSettingsPage", "book-builder/BookBuilderPage", "book-pages/BookPagesGallery", "profile/ProfilePage", "reader/AiRequestsPage", "reader/ReaderPage", "auth/ResetPasswordPage", "search/SearchPage", "shelf/ShelfPage", "users/UsersAdminPage"].map((path) => [`../features/${path}`, {}])),

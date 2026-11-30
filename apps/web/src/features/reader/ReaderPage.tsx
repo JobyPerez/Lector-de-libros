@@ -61,6 +61,7 @@ import { buildReaderNavigationItems, highlightPreview, notePreview, tocEntryKey 
 import { createChapterAudioExportNames, createStoredZip } from "./audio-zip";
 import { readCoverForId3, tagMp3ForExport } from "./mp3-tags";
 import { getOfflineChapterAudioStatus, invalidateOfflineBookAudioIfChanged, isOfflineAudioRevisionError, loadOfflineAudioBlockContaining, loadOfflineChapterAudioExport, normalizeContentRevision, OfflineAudioRevisionError, resolveChapterExportTrackNumbers, saveChapterAudioBlock } from "./offline-audio-cache";
+import { getDownloadedBookCover } from "../downloads/downloaded-cover";
 import { OriginalPageView } from "./OriginalPageView";
 import { ReaderChapterBoundary } from "./ReaderChapterBoundary";
 import { applyReadingElementLayout, buildAudioBlockTimings, findReadableParagraph, isReadable, nextAudioCursor } from "./reading-elements";
@@ -1124,6 +1125,7 @@ export function ReaderPage() {
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const accessToken = useAuthStore((state) => state.accessToken);
+  const audioOwnerId = useAuthStore((state) => state.user?.userId);
   const userAiCredentials = useAuthStore((state) => state.user?.aiCredentials);
   const [currentPageNumber, setCurrentPageNumber] = useState(1);
   const [currentPageId, setCurrentPageId] = useState(searchParams.get("pageId")?.trim() ?? "");
@@ -2255,13 +2257,13 @@ export function ReaderPage() {
   useEffect(() => {
     let isMounted = true;
 
-    if (!contentRevision || !activeOfflineChapterId || selectedTtsEngine !== "deepgram") {
+    if (!audioOwnerId || !contentRevision || !activeOfflineChapterId || selectedTtsEngine !== "deepgram") {
       setOfflineAudioStatus(null);
       return;
     }
 
     invalidateOfflineBookAudioIfChanged(bookId, contentRevision)
-      .then(() => getOfflineChapterAudioStatus(bookId, activeOfflineChapterId, selectedVoiceModel))
+      .then(() => getOfflineChapterAudioStatus(bookId, activeOfflineChapterId, selectedVoiceModel, audioOwnerId))
       .then((status) => {
         if (isMounted) {
           setOfflineAudioStatus(status);
@@ -2277,11 +2279,20 @@ export function ReaderPage() {
     return () => {
       isMounted = false;
     };
-  }, [activeOfflineChapterId, bookId, contentRevision, selectedTtsEngine, selectedVoiceModel]);
+  }, [activeOfflineChapterId, audioOwnerId, bookId, contentRevision, selectedTtsEngine, selectedVoiceModel]);
 
   async function downloadChapterAudioOffline() {
-    if (!contentRevision || !accessToken || !activeOfflineChapterId) {
+    if (!audioOwnerId || !contentRevision || !accessToken || !activeOfflineChapterId) {
       return;
+    }
+
+    const owner = { userId: audioOwnerId, bookTitle: bookQuery.data?.book.title ?? pageQuery.data?.book.title ?? "Libro sin título" };
+    function currentDownloadToken() {
+      const session = useAuthStore.getState();
+      if (session.user?.userId !== owner.userId || !session.accessToken) {
+        throw new DOMException("La sesión cambió.", "AbortError");
+      }
+      return session.accessToken;
     }
 
     setIsOfflineAudioDownloading(true);
@@ -2291,7 +2302,8 @@ export function ReaderPage() {
     try {
       const downloadRevision = contentRevision;
       await invalidateOfflineBookAudioIfChanged(bookId, downloadRevision);
-      const plan = await fetchChapterAudioOfflinePlan(accessToken, bookId, activeOfflineChapterId, selectedVoiceModel);
+      const plan = await fetchChapterAudioOfflinePlan(currentDownloadToken(), bookId, activeOfflineChapterId, selectedVoiceModel);
+      currentDownloadToken();
       if (plan.blocks.length === 0) {
         setOfflineAudioMessage("Este capítulo no tiene texto para descargar como audio.");
         return;
@@ -2318,13 +2330,18 @@ export function ReaderPage() {
             continue;
           }
 
-          const response = await requestParagraphAudioBlock(accessToken as string, bookId, block.startSequenceNumber, {
+          const response = await requestParagraphAudioBlock(currentDownloadToken(), bookId, block.startSequenceNumber, {
             endSequenceNumber: plan.endSequenceNumber,
             paragraphCount: block.paragraphCount,
             voiceModel: plan.voiceModel
           });
+          currentDownloadToken();
           if (contentRevisionRef.current !== downloadRevision) {
             throw new OfflineAudioRevisionError();
+          }
+          if (!response.blob.size || response.paragraphs.length !== block.paragraphCount
+            || response.paragraphs[0]?.sequenceNumber !== block.startSequenceNumber) {
+            throw new Error("Un bloque no coincide con la descarga. Vuelve a intentarlo.");
           }
           await saveChapterAudioBlock(bookId, plan, {
             blob: response.blob,
@@ -2332,14 +2349,18 @@ export function ReaderPage() {
             paragraphs: response.paragraphs,
             nextSequenceNumber: response.nextSequenceNumber,
             startSequenceNumber: block.startSequenceNumber
-          }, downloadRevision);
+          }, downloadRevision, owner);
           completedBlocks += 1;
           setOfflineAudioProgress({ completed: completedBlocks, total: plan.blocks.length });
         }
       }
 
       await Promise.all(Array.from({ length: Math.min(OFFLINE_AUDIO_DOWNLOAD_CONCURRENCY, plan.blocks.length) }, () => worker()));
-      const status = await getOfflineChapterAudioStatus(bookId, plan.chapterId, plan.voiceModel);
+      const status = await getOfflineChapterAudioStatus(bookId, plan.chapterId, plan.voiceModel, owner.userId);
+      if (status?.isComplete) {
+        await getDownloadedBookCover(owner.userId, bookId, true,
+          typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(6000) : undefined, downloadRevision).catch(() => undefined);
+      }
       setOfflineAudioStatus(status);
       setOfflineAudioMessage(`Capítulo disponible offline. Coste estimado generado: ${estimatedCost}.`);
     } catch (error) {
@@ -2351,7 +2372,7 @@ export function ReaderPage() {
   }
 
   async function exportChapterAudioFiles() {
-    if (!contentRevision || !activeOfflineChapterId) {
+    if (!audioOwnerId || !contentRevision || !activeOfflineChapterId) {
       return;
     }
 
@@ -2360,7 +2381,7 @@ export function ReaderPage() {
 
     try {
       await invalidateOfflineBookAudioIfChanged(bookId, contentRevision);
-      const exportData = await loadOfflineChapterAudioExport(bookId, activeOfflineChapterId, selectedVoiceModel);
+      const exportData = await loadOfflineChapterAudioExport(bookId, activeOfflineChapterId, selectedVoiceModel, audioOwnerId);
       if (!exportData || exportData.blocks.length === 0) {
         setOfflineAudioMessage("Primero descarga el capítulo para poder exportar sus archivos MP3.");
         return;
@@ -3311,7 +3332,7 @@ export function ReaderPage() {
   async function resolveAudioBlock(startSequenceNumber: number, voiceModel: string, paragraphCount = AUDIO_BLOCK_PARAGRAPH_COUNT) {
     if (!contentRevision) throw new OfflineAudioRevisionError();
     const offlineBlock = await invalidateOfflineBookAudioIfChanged(bookId, contentRevision)
-      .then(() => loadOfflineAudioBlockContaining(bookId, voiceModel, startSequenceNumber)).catch((error: unknown) => {
+      .then(() => audioOwnerId ? loadOfflineAudioBlockContaining(bookId, voiceModel, startSequenceNumber, audioOwnerId) : null).catch((error: unknown) => {
         if (isOfflineAudioRevisionError(error)) throw error;
         return null;
       });
@@ -5467,6 +5488,7 @@ export function ReaderPage() {
               >
                 {isOfflineAudioExporting ? "Preparando ZIP..." : "Descargar archivos MP3"}
               </button>
+              <Link to="/downloads">Ir a Descargas</Link>
             </div>
           ) : null}
         </ReaderFloatingAudioPopover>

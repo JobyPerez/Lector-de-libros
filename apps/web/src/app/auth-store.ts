@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 const accessTokenKey = "lector.accessToken";
 const refreshTokenKey = "lector.refreshToken";
+const offlineAccountKey = "lector.offlineAccount";
 
 export type UserRole = "ADMIN" | "EDITOR";
 
@@ -58,13 +59,34 @@ export type SessionUser = {
   username: string;
 };
 
+export type OfflineAccount = { userId: string; name: string };
+
+function rememberOfflineAccount(user: SessionUser): OfflineAccount {
+  const account = { userId: user.userId, name: user.displayName || user.username };
+  localStorage.setItem(offlineAccountKey, JSON.stringify(account));
+  return account;
+}
+
+function readOfflineAccount(): OfflineAccount | null {
+  try {
+    const account = JSON.parse(localStorage.getItem(offlineAccountKey) ?? "null") as Partial<OfflineAccount> | null;
+    return typeof account?.userId === "string" && account.userId && typeof account.name === "string"
+      ? { userId: account.userId, name: account.name }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 type AuthState = {
   accessToken: string | null;
   isHydrated: boolean;
   refreshToken: string | null;
   user: SessionUser | null;
+  offlineAccount: OfflineAccount | null;
   clearSession: () => void;
   hydrateFromStorage: () => void;
+  confirmUser: (accessToken: string, user: SessionUser) => void;
   setSession: (session: { accessToken: string; refreshToken: string; user: SessionUser }) => void;
 };
 
@@ -73,25 +95,33 @@ export const useAuthStore = create<AuthState>((set) => ({
   isHydrated: false,
   refreshToken: null,
   user: null,
+  offlineAccount: null,
   clearSession: () => {
     localStorage.removeItem(accessTokenKey);
     localStorage.removeItem(refreshTokenKey);
-    set({ accessToken: null, isHydrated: true, refreshToken: null, user: null });
+    localStorage.removeItem(offlineAccountKey);
+    set({ accessToken: null, isHydrated: true, refreshToken: null, user: null, offlineAccount: null });
   },
   hydrateFromStorage: () => {
     const accessToken = localStorage.getItem(accessTokenKey);
     const refreshToken = localStorage.getItem(refreshTokenKey);
 
     if (!accessToken || !refreshToken) {
-      set({ isHydrated: true });
+      set({ accessToken: null, refreshToken: null, user: null, offlineAccount: null, isHydrated: true });
       return;
     }
 
-    set({ accessToken, isHydrated: true, refreshToken });
+    set((state) => ({
+      accessToken, isHydrated: true, refreshToken, offlineAccount: readOfflineAccount(),
+      user: state.accessToken === accessToken ? state.user : null
+    }));
+  },
+  confirmUser: (accessToken, user) => {
+    set((state) => state.accessToken === accessToken ? { user, offlineAccount: rememberOfflineAccount(user) } : state);
   },
   setSession: ({ accessToken, refreshToken, user }) => {
     localStorage.setItem(accessTokenKey, accessToken);
     localStorage.setItem(refreshTokenKey, refreshToken);
-    set({ accessToken, isHydrated: true, refreshToken, user });
+    set({ accessToken, isHydrated: true, refreshToken, user, offlineAccount: rememberOfflineAccount(user) });
   }
 }));

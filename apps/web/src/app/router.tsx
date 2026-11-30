@@ -1,15 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { createBrowserRouter, createRoutesFromElements, NavLink, Navigate, Outlet, Route, RouterProvider, useLocation, useNavigationType, useOutlet } from "react-router-dom";
+import { createBrowserRouter, createRoutesFromElements, NavLink, Navigate, Outlet, Route, RouterProvider, useLocation, useNavigationType, useOutlet, useOutletContext } from "react-router-dom";
 import { registerSW } from "virtual:pwa-register";
 
-import { fetchAppVersion, fetchCurrentUser, type AppVersionCommit, type AppVersionResponse } from "./api";
+import { fetchAppVersion, fetchCurrentUser, type ApiRequestError, type AppVersionCommit, type AppVersionResponse } from "./api";
 import { useAuthStore, type SessionUser } from "./auth-store";
 import { RabbitMark } from "../components/RabbitMark";
 import { LoginPage } from "../features/auth/LoginPage";
 import { AiSettingsPage } from "../features/ai-settings/AiSettingsPage";
 import { BookBuilderPage } from "../features/book-builder/BookBuilderPage";
 import { BookPagesGallery, GalleryPageDestination } from "../features/book-pages/BookPagesGallery";
+import { DownloadsPage, type DownloadsPageProps } from "../features/downloads/DownloadsPage";
 import { ProfilePage } from "../features/profile/ProfilePage";
 import { AiRequestsPage } from "../features/reader/AiRequestsPage";
 import { ReaderPage } from "../features/reader/ReaderPage";
@@ -19,6 +20,7 @@ import { ShelfPage } from "../features/shelf/ShelfPage";
 import { UsersAdminPage } from "../features/users/UsersAdminPage";
 import { ThemeProvider } from "./theme-provider";
 import { confirmPendingNavigation } from "../hooks/useUnsavedChanges";
+import { useBrowserOnline } from "../hooks/useBrowserOnline";
 
 const queryClient = new QueryClient();
 const routerBaseName = import.meta.env.BASE_URL.replace(/\/$/, "") || "/";
@@ -271,6 +273,7 @@ function formatCommitList(commits: AppVersionCommit[], options: { showMeta?: boo
 }
 
 function AppUpdateGate() {
+  const isOnline = useBrowserOnline();
   const [updateState, setUpdateState] = useState<AppUpdateState>({
     errorMessage: null,
     hasPendingUpdate: false,
@@ -286,6 +289,7 @@ function AppUpdateGate() {
     }
 
     let isMounted = true;
+    let updateWaiting = false;
     let updateSWRef: ((reloadPage?: boolean) => Promise<void>) | null = null;
 
     async function loadUpdateInfo() {
@@ -335,6 +339,7 @@ function AppUpdateGate() {
     updateSWRef = registerSW({
       immediate: true,
       onNeedRefresh() {
+        updateWaiting = true;
         setUpdateState((current) => ({ ...current, hasPendingUpdate: true, updateSW: updateSWRef }));
         void loadUpdateInfo();
       },
@@ -344,17 +349,24 @@ function AppUpdateGate() {
         }
 
         window.setInterval(() => {
-          void registration.update();
+          if (navigator.onLine) void registration.update().catch(() => undefined);
         }, 60 * 60 * 1000);
       }
     });
 
+    function checkWaitingUpdate() {
+      if (updateWaiting) void loadUpdateInfo();
+    }
+
+    window.addEventListener("online", checkWaitingUpdate);
     return () => {
       isMounted = false;
+      window.removeEventListener("online", checkWaitingUpdate);
     };
   }, []);
 
-  const hasMandatoryUpdate = updateState.hasPendingUpdate || updateState.isChecking || updateState.info?.hasUpdate === true || Boolean(updateState.errorMessage);
+  const hasMandatoryUpdate = isOnline && updateState.hasPendingUpdate && !updateState.isChecking
+    && (!updateState.errorMessage || updateState.info !== null);
 
   if (!hasMandatoryUpdate) {
     return null;
@@ -500,22 +512,53 @@ function ProtectedShell() {
   const accessToken = useAuthStore((state) => state.accessToken);
   const isHydrated = useAuthStore((state) => state.isHydrated);
   const user = useAuthStore((state) => state.user);
+  const offlineAccount = useAuthStore((state) => state.offlineAccount);
+  const confirmUser = useAuthStore((state) => state.confirmUser);
   const clearSession = useAuthStore((state) => state.clearSession);
   const location = useLocation();
+  const isOnline = useBrowserOnline();
+  const [unreachable, setUnreachable] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const needsValidation = useRef(false);
 
   useEffect(() => {
-    if (!accessToken || user) {
+    if (!isOnline) {
+      needsValidation.current = true;
+      setUnreachable(true);
       return;
     }
+    if (!accessToken || (user && !needsValidation.current)) return;
 
-    fetchCurrentUser(accessToken)
+    const controller = new AbortController();
+    let active = true;
+    const timeout = window.setTimeout(() => {
+      controller.abort();
+      needsValidation.current = true;
+      setUnreachable(true);
+    }, 5000);
+    fetchCurrentUser(accessToken, controller.signal)
       .then((response) => {
-        useAuthStore.setState((previous) => ({ ...previous, user: response.user }));
+        if (!active || controller.signal.aborted || useAuthStore.getState().accessToken !== accessToken) return;
+        needsValidation.current = false;
+        confirmUser(accessToken, response.user);
+        setUnreachable(false);
       })
-      .catch(() => {
-        clearSession();
-      });
-  }, [accessToken, clearSession, user]);
+      .catch((error: Partial<ApiRequestError> | null) => {
+        if (!active || controller.signal.aborted || useAuthStore.getState().accessToken !== accessToken) return;
+        if (error?.statusCode === 401 || error?.statusCode === 403) {
+          clearSession();
+        } else {
+          needsValidation.current = true;
+          setUnreachable(true);
+        }
+      })
+      .finally(() => window.clearTimeout(timeout));
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearTimeout(timeout);
+    };
+  }, [accessToken, clearSession, confirmUser, isOnline, retry, user?.userId]);
 
   if (!isHydrated) {
     return null;
@@ -531,13 +574,19 @@ function ProtectedShell() {
     );
   }
 
-  if (!user) {
+  const offline = !isOnline || unreachable;
+  const onDownloads = location.pathname.replace(/\/$/u, "") === "/downloads";
+  if (offline && offlineAccount && !onDownloads && !user) return <Navigate to="/downloads" replace />;
+  if (!user && !(offlineAccount && onDownloads)) {
     return (
       <div className="app-shell">
         <section className="panel loading-panel">
           <p className="eyebrow">Sesión</p>
-          <h2>Recuperando tu biblioteca</h2>
-          <p className="subdued">Estamos validando tu usuario y tus permisos.</p>
+          <h2>{offline ? "No se pudo conectar" : "Recuperando tu biblioteca"}</h2>
+          <p className="subdued">{offline
+            ? "Conéctate una vez con tu cuenta en este navegador para poder escuchar sus descargas sin conexión."
+            : "Estamos validando tu usuario y tus permisos."}</p>
+          {offline ? <button className="secondary-button" disabled={!isOnline} onClick={() => setRetry((value) => value + 1)} type="button">Reintentar</button> : null}
         </section>
       </div>
     );
@@ -556,25 +605,34 @@ function ProtectedShell() {
           </div>
         </div>
         <nav className="topnav">
-          <NavLink className={({ isActive }) => (isActive ? "topnav-link active" : "topnav-link")} to="/">
+          {!offline && user ? <NavLink className={({ isActive }) => (isActive ? "topnav-link active" : "topnav-link")} to="/">
             Estantería
+          </NavLink> : null}
+          <NavLink className={({ isActive }) => (isActive ? "topnav-link active" : "topnav-link")} to="/downloads">
+            Descargas
           </NavLink>
-          {user.role === "ADMIN" ? (
+          {!offline && user?.role === "ADMIN" ? (
             <NavLink className={({ isActive }) => (isActive ? "topnav-link active" : "topnav-link")} to="/users">
               Usuarios
             </NavLink>
           ) : null}
         </nav>
         <div className="topbar-actions">
-          <ProfileMenu onLogout={async () => {
+          {!offline && user ? <ProfileMenu onLogout={async () => {
             if (await confirmPendingNavigation()) {
               clearSession();
             }
-          }} user={user} />
+          }} user={user} /> : <button className="secondary-button" onClick={clearSession} type="button">Cerrar sesión</button>}
         </div>
       </header>
       <main>
-        <AnimatedRouteOutlet />
+        {offline && offlineAccount && !onDownloads ? <Navigate to="/downloads" replace /> : null}
+        {onDownloads && offlineAccount ? <Outlet key={offlineAccount.userId} context={{
+          account: offlineAccount,
+          canCheckDownloads: !offline && user?.userId === offlineAccount.userId,
+          offline,
+          retryConnection: unreachable && isOnline ? () => setRetry((value) => value + 1) : null
+        } satisfies DownloadsPageProps} /> : <AnimatedRouteOutlet />}
       </main>
     </div>
   );
@@ -585,9 +643,19 @@ function StartupHydrator() {
 
   useEffect(() => {
     hydrateFromStorage();
+    function syncSession(event: StorageEvent) {
+      if (event.key === null || event.key === "lector.accessToken") hydrateFromStorage();
+    }
+    window.addEventListener("storage", syncSession);
+    return () => window.removeEventListener("storage", syncSession);
   }, [hydrateFromStorage]);
 
   return null;
+}
+
+function DownloadsRoute() {
+  const props = useOutletContext<DownloadsPageProps | undefined>();
+  return props ? <DownloadsPage {...props} /> : null;
 }
 
 const router = createBrowserRouter(createRoutesFromElements(
@@ -610,6 +678,7 @@ const router = createBrowserRouter(createRoutesFromElements(
     />
     <Route element={<ProtectedShell />}>
       <Route path="/" element={<ShelfPage />} />
+      <Route path="/downloads" element={<DownloadsRoute />} />
       <Route path="/search" element={<SearchPage />} />
       <Route path="/profile" element={<ProfilePage />} />
       <Route path="/ai-settings" element={<AiSettingsPage />} />

@@ -24,7 +24,7 @@ function done(transaction: IDBTransaction) {
   });
 }
 
-function open(version = 2) {
+function open(version?: number) {
   return new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(databaseName, version);
     request.onupgradeneeded = () => {

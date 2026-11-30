@@ -3,11 +3,13 @@ import { DEEPGRAM_TTS_MODELS, type BookLanguageCode } from "./book-language";
 
 const apiBaseUrl = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
 
-let refreshSessionPromise: Promise<AuthResponse> | null = null;
+let refreshSession: { token: string; promise: Promise<AuthResponse> } | null = null;
+let lastTokenRotation: { previous: string | null; next: string } | null = null;
 
 type ApiOptions = {
   accessToken?: string | null;
   body?: unknown;
+  cache?: RequestCache;
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   signal?: AbortSignal;
 };
@@ -60,11 +62,6 @@ function createHeaders(options: { accessToken?: string | null | undefined; conte
     ...(options.contentType ? { "Content-Type": options.contentType } : {}),
     ...(options.accessToken ? { Authorization: `Bearer ${options.accessToken}` } : {})
   };
-}
-
-async function parseErrorMessage(response: Response, fallbackMessage: string): Promise<string> {
-  const payload = (await response.json().catch(() => null)) as ApiErrorPayload | null;
-  return payload?.message ?? fallbackMessage;
 }
 
 async function createApiRequestError(response: Response, fallbackMessage: string): Promise<ApiRequestError> {
@@ -132,42 +129,40 @@ export function fetchAiConfig() {
   return request<AiConfigResponse>("/ai-config");
 }
 
-async function refreshAccessToken(): Promise<string> {
-  if (!refreshSessionPromise) {
-    const { clearSession, refreshToken } = useAuthStore.getState();
-
-    if (!refreshToken) {
-      clearSession();
-      throw new Error("La sesión ha caducado. Vuelve a iniciar sesión.");
-    }
-
-    refreshSessionPromise = fetch(`${apiBaseUrl}/auth/refresh`, {
+async function refreshAccessToken(refreshToken: string): Promise<string> {
+  if (refreshSession?.token !== refreshToken) {
+    const promise = fetch(`${apiBaseUrl}/auth/refresh`, {
       body: JSON.stringify({ refreshToken }),
       headers: createHeaders({ contentType: "application/json" }),
       method: "POST"
     })
       .then(async (response) => {
         if (!response.ok) {
-          const message = await parseErrorMessage(response, "No se pudo renovar la sesión.");
-          if (response.status === 400 || response.status === 401) {
-            clearSession();
+          const error = await createApiRequestError(response, "No se pudo renovar la sesión.");
+          if ((response.status === 400 || response.status === 401 || response.status === 403)
+            && useAuthStore.getState().refreshToken === refreshToken) {
+            useAuthStore.getState().clearSession();
           }
 
-          throw new Error(message);
+          throw error;
         }
 
         return response.json() as Promise<AuthResponse>;
       })
       .then((session) => {
-        useAuthStore.getState().setSession(session);
+        const current = useAuthStore.getState();
+        if (current.refreshToken !== refreshToken) throw new DOMException("La sesión cambió.", "AbortError");
+        lastTokenRotation = { previous: current.accessToken, next: session.accessToken };
+        current.setSession(session);
         return session;
       })
       .finally(() => {
-        refreshSessionPromise = null;
+        if (refreshSession?.promise === promise) refreshSession = null;
       });
+    refreshSession = { token: refreshToken, promise };
   }
 
-  const session = await refreshSessionPromise;
+  const session = await refreshSession.promise;
   return session.accessToken;
 }
 
@@ -176,6 +171,7 @@ async function fetchWithAutoRefresh(
   options: {
     accessToken?: string | null | undefined;
     body?: BodyInit | undefined;
+    cache?: RequestCache | undefined;
     fallbackMessage: string;
     headers?: RequestHeaders | undefined;
     method?: string | undefined;
@@ -196,6 +192,9 @@ async function fetchWithAutoRefresh(
     if (options.signal !== undefined) {
       requestInit.signal = options.signal;
     }
+    if (options.cache !== undefined) {
+      requestInit.cache = options.cache;
+    }
 
     if (options.body !== undefined) {
       requestInit.body = options.body;
@@ -209,7 +208,14 @@ async function fetchWithAutoRefresh(
     return response;
   }
 
-  const nextAccessToken = await refreshAccessToken();
+  options.signal?.throwIfAborted();
+  const current = useAuthStore.getState();
+  const nextAccessToken = current.accessToken === options.accessToken && current.refreshToken
+    ? await refreshAccessToken(current.refreshToken)
+    : lastTokenRotation?.previous === options.accessToken && lastTokenRotation.next === current.accessToken
+      ? current.accessToken
+      : null;
+  if (!nextAccessToken || useAuthStore.getState().accessToken !== nextAccessToken) return response;
   response = await executeFetch(nextAccessToken);
   return response;
 }
@@ -218,12 +224,14 @@ async function request<T>(path: string, options: ApiOptions = {}): Promise<T> {
   const response = await fetchWithAutoRefresh(path, {
     accessToken: options.accessToken,
     body: options.body ? JSON.stringify(options.body) : undefined,
+    cache: options.cache,
     fallbackMessage: "La solicitud no se pudo completar.",
     headers: createHeaders({
       accessToken: options.accessToken,
       contentType: options.body ? "application/json" : undefined
     }),
-    method: options.method ?? "GET"
+    method: options.method ?? "GET",
+    signal: options.signal
   });
 
   if (!response.ok) {
@@ -987,8 +995,8 @@ export function changeCurrentUserPassword(
   });
 }
 
-export function fetchCurrentUser(accessToken: string) {
-  return request<{ user: SessionUser }>("/auth/me", { accessToken });
+export function fetchCurrentUser(accessToken: string, signal?: AbortSignal) {
+  return request<{ user: SessionUser }>("/auth/me", { accessToken, cache: "no-store", ...(signal ? { signal } : {}) });
 }
 
 export type AwsCostLineItem = {
@@ -1054,9 +1062,11 @@ export function fetchOpencodeTopModels(accessToken: string, purpose: "ocr" | "su
   return request<OpencodeTopModelsResponse>(`/ai-settings/opencode-models?purpose=${encodeURIComponent(purpose)}${refresh ? "&refresh=true" : ""}`, { accessToken });
 }
 
-export function fetchBooks(accessToken: string, options?: { scope?: BookScope }) {
+export function fetchBooks(accessToken: string, options?: { scope?: BookScope; signal?: AbortSignal }) {
   const params = options?.scope ? `?scope=${encodeURIComponent(options.scope)}` : "";
-  return request<{ books: BookSummary[] }>(`/books${params}`, { accessToken });
+  return request<{ books: BookSummary[] }>(`/books${params}`, {
+    accessToken, ...(options?.signal ? { signal: options.signal, cache: "no-store" } : {})
+  });
 }
 
 export function createBook(accessToken: string, payload: { authorName?: string; languageCode: BookLanguageCode; sourceType: "PDF" | "EPUB" | "IMAGES"; synopsis?: string; title: string }) {

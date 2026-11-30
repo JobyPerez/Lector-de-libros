@@ -51,6 +51,14 @@ Las revisiones de contenido invalidan el audio offline del libro y la cola de re
 - Los bloques de una fila se muestran en paralelo, con igual altura en escritorio, y se apilan en movil. La voz sigue el orden guardado, completando un bloque antes del siguiente; no lee por lineas alternadas entre columnas.
 - Las zonas del editor corresponden a la imagen de trabajo, no necesariamente al snapshot original si se ha recortado. Recortar, sustituir o rotar la imagen invalida las cajas, conservando roles y flags; despues pueden marcarse nuevas zonas o repetir el OCR.
 - No se incluye reconstruccion exacta del diseno, estilos de color/fondo/bordes ni tratamiento especifico de marcadores de listas.
+
+## Escuchar sin conexion
+
+- Con conexion, usa **Opciones de audio → Descargar capítulo** con una voz de Deepgram. Los capitulos completos aparecen en **Descargas**, en el mismo navegador y dispositivo.
+- Si ya abriste la app e iniciaste sesion con conexion, al volver a abrirla sin red se muestran solo las descargas de esa cuenta. El reproductor no carga paginas ni sigue parrafos. Encadena las pistas de cada capitulo y, opcionalmente, continua con el siguiente si esta descargado con la misma voz.
+- Puedes cambiar de pista dentro del capitulo. Si vuelves a abrir un capitulo sin terminar, el reproductor retoma la pista y el segundo guardados en el mismo navegador.
+- En **Descargas**, los capitulos se agrupan por libro y la miniatura se guarda en el dispositivo. Si una descarga antigua no tiene portada, se intenta obtenerla al abrir esta pantalla con conexion. El boton de papelera borra solo la descarga local del capitulo y de la voz indicados.
+- Abre **Descargas** con conexion para incorporar las descargas antiguas: solo se incorporan si el servidor confirma el acceso al libro y su revision coincide. Cerrar sesion oculta las descargas hasta que vuelvas a entrar con esa cuenta.
 - Los bloques se reordenan con botones accesibles, no mediante arrastre.
 - Las imagenes se amplian con el visor existente. La vista Original no resalta zonas durante la narracion; la voz sigue el orden adaptable.
 
