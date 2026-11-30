@@ -968,6 +968,53 @@ export const registerTtsRoutes: FastifyPluginAsync = async (app) => {
       );
 
       const paragraphs = (result.rows ?? []) as TtsOfflineParagraphRow[];
+      // Numeración global de pistas en todo el libro para que los reproductores
+      // ordenen bien los capítulos cuando varios ZIP del mismo álbum se importan
+      // juntos. Cuenta cada sección con el mismo límite que su descarga,
+      // incluso cuando una sección padre también incluye las subsecciones.
+      const sequenceResult = await connection.execute(
+        `
+          SELECT
+            bp.sequence_number AS "sequenceNumber"
+          FROM book_paragraphs bp
+          WHERE bp.book_id = :bookId
+            AND bp.is_active = 1
+            AND bp.read_aloud = 1
+          ORDER BY bp.sequence_number ASC
+        `,
+        {
+          bookId: params.bookId
+        }
+      );
+      const readableSequenceNumbers = ((sequenceResult.rows ?? []) as Array<{ sequenceNumber: number }>)
+        .map((row) => Number(row.sequenceNumber))
+        .filter((sequenceNumber) => Number.isFinite(sequenceNumber));
+      let globalTrackOffset = 0;
+      let globalTrackTotal = 0;
+      function lowerBound(sequence: number) {
+        let low = 0;
+        let high = readableSequenceNumbers.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (readableSequenceNumbers[middle]! < sequence) low = middle + 1;
+          else high = middle;
+        }
+        return low;
+      }
+      const sectionEnds: number[] = [];
+      const pendingSections: number[] = [];
+      for (const [index, entry] of outline.entries()) {
+        while (pendingSections.length && outline[pendingSections.at(-1)!]!.level >= entry.level) {
+          sectionEnds[pendingSections.pop()!] = entry.sequenceNumber;
+        }
+        pendingSections.push(index);
+      }
+      for (const [index, entry] of outline.entries()) {
+        const paragraphCount = lowerBound(sectionEnds[index] ?? Infinity) - lowerBound(entry.sequenceNumber);
+        const blockCount = Math.ceil(paragraphCount / MAX_TTS_BLOCK_PARAGRAPH_COUNT);
+        if (index < sectionIndex) globalTrackOffset += blockCount;
+        globalTrackTotal += blockCount;
+      }
       const blocks: Array<{
         cachedCharacters: number;
         missingCharacters: number;
@@ -1020,6 +1067,9 @@ export const registerTtsRoutes: FastifyPluginAsync = async (app) => {
         endSequenceNumber: paragraphs.at(-1)?.sequenceNumber ?? section.sequenceNumber,
         estimatedCostUsd: estimateDeepgramAura2CostUsd(missingCharacters),
         empty: paragraphs.length === 0,
+        globalTrackOffset,
+        globalTrackTotal,
+        globalTrackVersion: 2,
         missingCharacters,
         paragraphCount: paragraphs.length,
         startSequenceNumber: section.sequenceNumber,

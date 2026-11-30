@@ -75,6 +75,10 @@ test("TTS selects active narration and rejects inactive or stale cached content"
             && (binds.endSequenceNumber === undefined || (isBlock ? p.sequenceNumber <= binds.endSequenceNumber : p.sequenceNumber < binds.endSequenceNumber)));
           return { rows: isBlock ? selected.slice(0, binds.paragraphCount) : selected };
         }
+        if (binds.paragraphId === undefined && binds.startSequenceNumber === undefined && !sql.includes("element_role")) {
+          assert.match(sql, /sequence_number AS "sequenceNumber"/);
+          return { rows: paragraphs.filter((p) => p.isActive === 1 && p.readAloud === 1).map((p) => ({ sequenceNumber: p.sequenceNumber })) };
+        }
         assert.match(sql, /is_active AS "active"/);
         assert.match(sql, /include_in_toc AS "includeInToc"/);
         return { rows: paragraphs.map((p) => ({ ...p, active: p.isActive })) };
@@ -133,6 +137,8 @@ test("TTS selects active narration and rejects inactive or stale cached content"
     assert.equal(plan.endSequenceNumber, 6);
     assert.equal(plan.totalCharacters, "Text 3.Text 6.".length);
     assert.equal(plan.missingCharacters, 0);
+    assert.equal(plan.globalTrackOffset, 0);
+    assert.equal(plan.globalTrackTotal, 2);
     const inactive = await app.inject({ method: "GET", url: `/books/${bookId}/sections/${paragraphs[0]!.paragraphId}/tts/offline-plan` });
     assert.equal(inactive.statusCode, 404);
   });

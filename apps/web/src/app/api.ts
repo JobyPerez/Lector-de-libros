@@ -502,6 +502,9 @@ export type ChapterAudioOfflinePlan = {
   chapterId: string;
   endSequenceNumber: number;
   estimatedCostUsd: number;
+  globalTrackOffset?: number;
+  globalTrackTotal?: number;
+  globalTrackVersion?: number;
   missingCharacters: number;
   startSequenceNumber: number;
   title: string;

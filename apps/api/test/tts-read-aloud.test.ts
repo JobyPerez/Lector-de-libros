@@ -35,6 +35,7 @@ function paragraph(sequenceNumber: number, readAloud = 1, elementRole = "body") 
 test("TTS respeta read_aloud con DB simulada y acceso VIEWER", async (t) => {
   let paragraphs = [paragraph(1, 0), paragraph(2, 0), paragraph(3), paragraph(4, 0), paragraph(5), paragraph(6, 0), paragraph(7), paragraph(8, 0)];
   let headings = [1, 7];
+  const headingLevels = new Map<number, number>();
   const queries: string[] = [];
   const connection = {
     async execute(sql: string, binds: Record<string, any> = {}) {
@@ -51,7 +52,10 @@ test("TTS respeta read_aloud con DB simulada y acceso VIEWER", async (t) => {
       }
       if (sql.includes("FROM books")) return { rows: [{ title: "Libro", languageCode: "es" }] };
       if (sql.includes("FROM book_pages")) {
-        return { rows: headings.map((sequence) => ({ pageNumber: sequence, htmlContent: '<h1 data-paragraph-number="1">Capitulo</h1>' })) };
+        return { rows: headings.map((sequence) => {
+          const level = headingLevels.get(sequence) ?? 1;
+          return { pageNumber: sequence, htmlContent: `<h${level} data-paragraph-number="1">Capitulo</h${level}>` };
+        }) };
       }
       if (sql.includes('AS "nextSequenceNumber"')) {
         assert.match(sql, /read_aloud = 1/);
@@ -71,6 +75,10 @@ test("TTS respeta read_aloud con DB simulada y acceso VIEWER", async (t) => {
             && p.sequenceNumber >= binds.startSequenceNumber
             && (binds.endSequenceNumber === undefined || (isBlock ? p.sequenceNumber <= binds.endSequenceNumber : p.sequenceNumber < binds.endSequenceNumber)));
           return { rows: isBlock ? selected.slice(0, binds.paragraphCount) : selected };
+        }
+        if (binds.paragraphId === undefined && binds.startSequenceNumber === undefined && !sql.includes("element_role")) {
+          assert.match(sql, /sequence_number AS "sequenceNumber"/);
+          return { rows: paragraphs.filter((p) => p.readAloud === 1).map((p) => ({ sequenceNumber: p.sequenceNumber })) };
         }
         assert.match(sql, /element_role AS "elementRole"/);
         return { rows: paragraphs };
@@ -138,6 +146,12 @@ test("TTS respeta read_aloud con DB simulada y acceso VIEWER", async (t) => {
     assert.equal(plan.paragraphCount, 8);
     assert.equal(plan.empty, false);
     assert.deepEqual(plan.blocks.map((b: { startSequenceNumber: number; paragraphCount: number }) => [b.startSequenceNumber, b.paragraphCount]), [[2, 6], [14, 2]]);
+    assert.equal(plan.globalTrackOffset, 0);
+    assert.equal(plan.globalTrackTotal, 3);
+    const next = await app.inject({ method: "GET", url: `/books/${bookId}/sections/${paragraphs[16]!.paragraphId}/tts/offline-plan` });
+    assert.equal(next.statusCode, 200);
+    assert.equal(next.json().globalTrackOffset, 2);
+    assert.equal(next.json().globalTrackTotal, 3);
     assert.equal(plan.endSequenceNumber, 16);
     assert.equal(plan.missingCharacters, 0);
     assert.equal(plan.totalCharacters, paragraphs.filter((p) => p.readAloud === 1 && p.sequenceNumber < 17).reduce((sum, p) => sum + normalizeTextForDeepgram(p.paragraphText).length, 0));
@@ -145,6 +159,25 @@ test("TTS respeta read_aloud con DB simulada y acceso VIEWER", async (t) => {
     const block = await app.inject({ method: "POST", url: `/books/${bookId}/tts/block`, payload: last });
     assert.equal(block.statusCode, 200);
     assert.equal(block.body, "audio-14audio-16");
+  });
+
+  await t.test("las secciones anidadas reservan las pistas reales de cada descarga sin solaparse", async () => {
+    paragraphs = Array.from({ length: 10 }, (_, i) => paragraph(i + 1));
+    headings = [1, 3, 10];
+    headingLevels.set(3, 2);
+    try {
+      for (const [sequence, offset, blocks] of [[10, 4, 1], [1, 0, 2], [3, 2, 2]] as const) {
+        const response = await app.inject({ method: "GET", url: `/books/${bookId}/sections/${paragraphs[sequence - 1]!.paragraphId}/tts/offline-plan` });
+        assert.equal(response.statusCode, 200);
+        const plan = response.json();
+        assert.equal(plan.blocks.length, blocks);
+        assert.equal(plan.globalTrackOffset, offset);
+        assert.equal(plan.globalTrackTotal, 5);
+        assert.equal(plan.globalTrackVersion, 2);
+      }
+    } finally {
+      headingLevels.clear();
+    }
   });
 
   await t.test("capitulo solo excluido tiene plan vacio explicito", async () => {
@@ -155,6 +188,8 @@ test("TTS respeta read_aloud con DB simulada y acceso VIEWER", async (t) => {
     const plan = response.json();
     assert.deepEqual(plan.blocks, []);
     assert.equal(plan.empty, true);
+    assert.equal(plan.globalTrackOffset, 0);
+    assert.equal(plan.globalTrackTotal, 1);
     assert.equal(plan.paragraphCount, 0);
     assert.equal(plan.totalCharacters, 0);
     assert.equal(plan.estimatedCostUsd, 0);

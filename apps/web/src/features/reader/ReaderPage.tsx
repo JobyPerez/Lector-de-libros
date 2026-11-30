@@ -13,6 +13,7 @@ import {
   deleteNote,
   fetchAnnotationShareUsers,
   fetchBook,
+  fetchBookCover,
   fetchBookPage,
   fetchChapterAudioOfflinePlan,
   fetchDeepgramBalance,
@@ -57,8 +58,9 @@ import { useBookContentImageHtml } from "../../hooks/useBookContentImageHtml";
 import { usePageSwipe } from "../../hooks/usePageSwipe";
 import { ReaderAudioSettingsContent, ReaderFloatingAudioPopover, ReaderNavigationPanelContent, ReaderNavigationPopover, type ReaderAudioReadingTimeStats } from "./ReaderFloatingPanels";
 import { buildReaderNavigationItems, highlightPreview, notePreview, tocEntryKey } from "./reader-navigation";
-import { createStoredZip } from "./audio-zip";
-import { getOfflineChapterAudioStatus, invalidateOfflineBookAudioIfChanged, isOfflineAudioRevisionError, loadOfflineAudioBlockContaining, loadOfflineChapterAudioExport, normalizeContentRevision, OfflineAudioRevisionError, saveChapterAudioBlock } from "./offline-audio-cache";
+import { createChapterAudioExportNames, createStoredZip } from "./audio-zip";
+import { readCoverForId3, tagMp3ForExport } from "./mp3-tags";
+import { getOfflineChapterAudioStatus, invalidateOfflineBookAudioIfChanged, isOfflineAudioRevisionError, loadOfflineAudioBlockContaining, loadOfflineChapterAudioExport, normalizeContentRevision, OfflineAudioRevisionError, resolveChapterExportTrackNumbers, saveChapterAudioBlock } from "./offline-audio-cache";
 import { OriginalPageView } from "./OriginalPageView";
 import { ReaderChapterBoundary } from "./ReaderChapterBoundary";
 import { applyReadingElementLayout, buildAudioBlockTimings, findReadableParagraph, isReadable, nextAudioCursor } from "./reading-elements";
@@ -330,17 +332,6 @@ function estimateReadingMinutes(wordCount: number, playbackRate: number) {
 
 function estimateDeepgramTtsCostUsd(characterCount: number) {
   return (Math.max(0, characterCount) / 1000) * DEEPGRAM_AURA2_COST_USD_PER_1000_CHARACTERS;
-}
-
-function sanitizeDownloadFileName(value: string) {
-  const normalizedValue = value
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/gu, "")
-    .replace(/[^a-z0-9._-]+/giu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .toLowerCase();
-
-  return normalizedValue || "capitulo";
 }
 
 function downloadBlob(blob: Blob, fileName: string) {
@@ -2380,33 +2371,103 @@ export function ReaderPage() {
         return;
       }
 
-      const baseFileName = sanitizeDownloadFileName(`${exportData.manifest.title}-${exportData.manifest.voiceModel}`);
-      const manifest = {
-        bookId: exportData.manifest.bookId,
-        blocks: exportData.blocks.map((block, index) => ({
-          fileName: `${String(index + 1).padStart(3, "0")}-seq-${block.startSequenceNumber}.mp3`,
+      const bookTitle = bookQuery.data?.book.title?.trim() || exportData.manifest.title;
+      const artistName = bookQuery.data?.book.authorName?.trim() || "Autor desconocido";
+      const chapterTitle = exportData.manifest.title;
+      const totalTracks = exportData.blocks.length;
+      const { trackOffset, trackTotal } = await resolveChapterExportTrackNumbers(exportData, async () => {
+        if (!accessToken) throw new Error("Conéctate al lector para actualizar la numeración de pistas antes de exportar.");
+        try {
+          return await fetchChapterAudioOfflinePlan(accessToken, bookId, activeOfflineChapterId, selectedVoiceModel);
+        } catch {
+          throw new Error("No se pudo consultar la numeración de pistas. Comprueba la conexión e inténtalo de nuevo.");
+        }
+      });
+      const { folderName, zipName, trackFileName } = createChapterAudioExportNames(bookTitle, chapterTitle, trackOffset, trackTotal);
+      const publicationYear = bookQuery.data?.book.publicationYear;
+      const releaseYear = typeof publicationYear === "number" && Number.isInteger(publicationYear)
+        ? String(publicationYear)
+        : "";
+
+      let coverAsset: { data: Uint8Array; mimeType: string } | null = null;
+      if (accessToken) {
+        try {
+          const coverBlob = await fetchBookCover(accessToken, bookId);
+          if (coverBlob) {
+            coverAsset = await readCoverForId3(coverBlob);
+          }
+        } catch {
+          coverAsset = null;
+        }
+      }
+
+      const taggedBlocks = await Promise.all(exportData.blocks.map(async (block, index) => {
+        const fileName = trackFileName(index);
+        const chapterTrack = `${index + 1}/${totalTracks}`;
+        const track = `${trackOffset + index + 1}/${trackTotal}`;
+        const trackTitle = totalTracks > 1 ? `${chapterTitle} (${chapterTrack})` : chapterTitle;
+        const audioBytes = new Uint8Array(await block.blob.arrayBuffer());
+        const taggedBytes = tagMp3ForExport(audioBytes, {
+          album: bookTitle,
+          albumArtist: artistName,
+          artist: artistName,
+          comment: `Lector de libros · ${exportData.manifest.voiceModel} · ${exportData.manifest.bookId}/${exportData.manifest.chapterId}`,
+          cover: coverAsset,
+          genre: "Audiobook",
+          title: trackTitle,
+          track,
+          year: releaseYear
+        });
+        const taggedCopy = taggedBytes.slice();
+        const taggedBlob = new Blob([taggedCopy.buffer as ArrayBuffer], { type: "audio/mpeg" });
+        return {
+          blob: taggedBlob,
+          chapterTrack,
+          fileName,
           paragraphCount: block.paragraphCount,
           paragraphs: block.paragraphs,
-          startSequenceNumber: block.startSequenceNumber
+          startSequenceNumber: block.startSequenceNumber,
+          track
+        };
+      }));
+
+      const manifest = {
+        album: bookTitle,
+        artist: artistName,
+        bookId: exportData.manifest.bookId,
+        blocks: taggedBlocks.map((block) => ({
+          chapterTrack: block.chapterTrack,
+          fileName: block.fileName,
+          paragraphCount: block.paragraphCount,
+          paragraphs: block.paragraphs,
+          startSequenceNumber: block.startSequenceNumber,
+          track: block.track
         })),
         chapterId: exportData.manifest.chapterId,
+        coverEmbedded: Boolean(coverAsset),
         exportedAt: new Date().toISOString(),
+        genre: "Audiobook",
+        tagged: true,
         title: exportData.manifest.title,
-        voiceModel: exportData.manifest.voiceModel
+        voiceModel: exportData.manifest.voiceModel,
+        year: releaseYear || null
       };
       const zipBlob = await createStoredZip([
         {
           data: JSON.stringify(manifest, null, 2),
-          name: "manifest.json"
+          name: `${folderName}/manifest.json`
         },
-        ...exportData.blocks.map((block, index) => ({
+        ...taggedBlocks.map((block) => ({
           data: block.blob,
-          name: `${String(index + 1).padStart(3, "0")}-seq-${block.startSequenceNumber}.mp3`
+          name: `${folderName}/${block.fileName}`
         }))
       ]);
 
-      downloadBlob(zipBlob, `${baseFileName}.zip`);
-      setOfflineAudioMessage(`ZIP preparado con ${exportData.blocks.length} archivos MP3.`);
+      if (contentRevisionRef.current !== contentRevision) throw new OfflineAudioRevisionError();
+      downloadBlob(zipBlob, zipName);
+      setOfflineAudioMessage(coverAsset
+        ? `ZIP preparado con ${taggedBlocks.length} archivos MP3 etiquetados (pistas ${trackOffset + 1}–${trackOffset + taggedBlocks.length} de ${trackTotal}, portada incluida).`
+        : `ZIP preparado con ${taggedBlocks.length} archivos MP3 etiquetados (pistas ${trackOffset + 1}–${trackOffset + taggedBlocks.length} de ${trackTotal}, sin portada: el libro no tiene carátula).`);
     } catch (error) {
       if (handleStaleAudioRevision(error)) return;
       setOfflineAudioMessage(error instanceof Error ? error.message : "No se pudieron exportar los archivos MP3.");

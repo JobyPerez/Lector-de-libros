@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { beforeEach, test } from "node:test";
 import type { ChapterAudioOfflinePlan } from "../../app/api";
-import { invalidateOfflineBookAudioIfChanged, isOfflineAudioRevisionError, loadOfflineAudioBlockContaining, loadOfflineChapterAudioExport, normalizeContentRevision, saveChapterAudioBlock } from "./offline-audio-cache";
+import { invalidateOfflineBookAudioIfChanged, isOfflineAudioRevisionError, loadOfflineAudioBlockContaining, loadOfflineChapterAudioExport, normalizeContentRevision, resolveChapterExportTrackNumbers, resolveExportTrackNumbers, saveChapterAudioBlock } from "./offline-audio-cache";
 
 const { IDBFactory } = createRequire(import.meta.url)("fake-indexeddb");
 beforeEach(() => { globalThis.indexedDB = new IDBFactory(); });
@@ -137,4 +137,41 @@ test("unknown or empty revisions reject without writing or opening storage", asy
       return true;
     });
   } finally { globalThis.indexedDB = database; }
+});
+
+test("solo acepta numeración global vigente y coherente", () => {
+  assert.deepEqual(resolveExportTrackNumbers({ globalTrackVersion: 2, globalTrackOffset: 7, globalTrackTotal: 19 }, 12), { trackOffset: 7, trackTotal: 19 });
+  assert.equal(resolveExportTrackNumbers({}, 7), null);
+  assert.equal(resolveExportTrackNumbers({ globalTrackOffset: 7, globalTrackTotal: 19 }, 12), null);
+  assert.equal(resolveExportTrackNumbers({ globalTrackVersion: 2, globalTrackOffset: 50, globalTrackTotal: 10 }, 3), null);
+});
+
+test("reexporta audio antiguo con pistas globales sin volver a descargar los bloques", async () => {
+  await saveChapterAudioBlock("book", plan, block);
+  const exported = await loadOfflineChapterAudioExport("book", "chapter", "voice");
+  assert.ok(exported);
+  const freshPlan = { ...plan, globalTrackVersion: 2, globalTrackOffset: 7, globalTrackTotal: 19 };
+  assert.deepEqual(await resolveChapterExportTrackNumbers(exported, async () => freshPlan), { trackOffset: 7, trackTotal: 19 });
+  await assert.rejects(resolveChapterExportTrackNumbers(exported, async () => ({
+    ...freshPlan, blocks: [{ ...plan.blocks[0]!, startSequenceNumber: 3 }]
+  })), /ya no coincide/);
+  await assert.rejects(resolveChapterExportTrackNumbers(exported, async () => plan), /numeración de pistas/);
+});
+
+test("el manifiesto conserva la numeración global del plan", async () => {
+  const revision = "2026-10-02T12:00:00.334000Z";
+  const globalPlan: ChapterAudioOfflinePlan = {
+    ...plan,
+    globalTrackVersion: 2,
+    globalTrackOffset: 7,
+    globalTrackTotal: 19
+  };
+  await invalidateOfflineBookAudioIfChanged("book", revision);
+  await saveChapterAudioBlock("book", globalPlan, block, revision);
+  const exported = await loadOfflineChapterAudioExport("book", "chapter", "voice");
+  assert.equal(exported?.manifest.globalTrackOffset, 7);
+  assert.equal(exported?.manifest.globalTrackTotal, 19);
+  assert.deepEqual(await resolveChapterExportTrackNumbers(exported!, async () => {
+    throw new Error("offline");
+  }), { trackOffset: 7, trackTotal: 19 });
 });

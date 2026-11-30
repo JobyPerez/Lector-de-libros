@@ -66,6 +66,31 @@ async function toBytes(data: ZipInputFile["data"]) {
   return new Uint8Array(await data.arrayBuffer());
 }
 
+/**
+ * Limpia un segmento de ruta (nombre de ZIP o carpeta) manteniendo mayúsculas,
+ * tildes y espacios para que se lea bien ("Dersu Uzala - Capítulo II").
+ * Solo elimina lo incompatible con sistemas de archivos: controles y `\/:*?"<>|`,
+ * además de puntos/espacios finales (prohibidos en Windows).
+ */
+export function sanitizeExportPathSegment(value: string, fallback: string): string {
+  const withoutHostile = value.replace(/[\x00-\x1f\\\/:*?"<>|]/gu, "-");
+  const collapsedSpaces = withoutHostile.replace(/\s+/gu, " ").trim();
+  const collapsedDashes = collapsedSpaces.replace(/-{2,}/gu, "-");
+  const trimmed = collapsedDashes.replace(/[. ]+$/u, "").slice(0, 120).replace(/[. ]+$/u, "");
+  return trimmed || fallback;
+}
+
+export function createChapterAudioExportNames(bookTitle: string, chapterTitle: string, trackOffset: number, trackTotal: number) {
+  const width = Math.max(6, String(trackTotal).length);
+  const prefix = (trackNumber: number) => String(trackNumber).padStart(width, "0");
+  const folderName = sanitizeExportPathSegment(`${prefix(trackOffset + 1)} - ${bookTitle} - ${chapterTitle}`, "capitulo");
+  return {
+    folderName,
+    zipName: `${folderName}.zip`,
+    trackFileName: (index: number) => `${sanitizeExportPathSegment(`${prefix(trackOffset + index + 1)} - ${chapterTitle}`, "pista")}.mp3`
+  };
+}
+
 function createLocalHeader(file: PreparedZipFile) {
   const header = new Uint8Array(30 + file.name.length);
   writeUint32(header, 0, 0x04034b50);

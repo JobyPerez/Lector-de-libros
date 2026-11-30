@@ -6,6 +6,9 @@ type OfflineAudioManifest = {
   chapterId: string;
   createdAt: string;
   endSequenceNumber: number;
+  globalTrackOffset?: number;
+  globalTrackTotal?: number;
+  globalTrackVersion?: number;
   title: string;
   totalBlockCount: number;
   updatedAt: string;
@@ -102,6 +105,45 @@ export function normalizeContentRevision(revision: string): string {
   return match ? `${match[1]}.${(match[2] ?? "").padEnd(6, "0")}Z` : revision;
 }
 
+export function resolveExportTrackNumbers(
+  manifest: Pick<ChapterAudioOfflinePlan, "globalTrackOffset" | "globalTrackTotal" | "globalTrackVersion">,
+  totalBlocks: number
+): { trackOffset: number; trackTotal: number } | null {
+  const storedOffset = manifest.globalTrackOffset;
+  const storedTotal = manifest.globalTrackTotal;
+  if (manifest.globalTrackVersion === 2
+    && totalBlocks > 0
+    && storedOffset !== undefined
+    && storedTotal !== undefined
+    && Number.isInteger(storedOffset)
+    && Number.isInteger(storedTotal)
+    && storedOffset >= 0
+    && storedTotal >= storedOffset + totalBlocks) {
+    return { trackOffset: storedOffset, trackTotal: storedTotal };
+  }
+  return null;
+}
+
+export async function resolveChapterExportTrackNumbers(
+  exportData: OfflineChapterAudioExport,
+  loadPlan: () => Promise<ChapterAudioOfflinePlan>
+) {
+  const { blocks, manifest } = exportData;
+  const cached = resolveExportTrackNumbers(manifest, blocks.length);
+  if (cached) return cached;
+
+  const plan = await loadPlan();
+  if (plan.chapterId !== manifest.chapterId || plan.voiceModel !== manifest.voiceModel
+    || plan.blocks.length !== blocks.length
+    || plan.blocks.some((block, index) => block.startSequenceNumber !== blocks[index]?.startSequenceNumber
+      || block.paragraphCount !== blocks[index]?.paragraphCount)) {
+    throw new Error("La descarga offline ya no coincide con el capítulo. Actualiza la descarga antes de exportar los MP3.");
+  }
+  const tracks = resolveExportTrackNumbers(plan, blocks.length);
+  if (!tracks) throw new Error("El servidor no pudo proporcionar la numeración de pistas del libro.");
+  return tracks;
+}
+
 // Await before reading or downloading audio for the observed content revision.
 export async function invalidateOfflineBookAudioIfChanged(bookId: string, contentRevision: string): Promise<void> {
   if (!contentRevision.trim()) throw new OfflineAudioRevisionError();
@@ -190,6 +232,9 @@ export async function saveChapterAudioBlock(
           chapterId: plan.chapterId,
           createdAt: existingManifest?.createdAt ?? now,
           endSequenceNumber: plan.endSequenceNumber,
+          ...(plan.globalTrackOffset !== undefined ? { globalTrackOffset: plan.globalTrackOffset } : {}),
+          ...(plan.globalTrackTotal !== undefined ? { globalTrackTotal: plan.globalTrackTotal } : {}),
+          ...(plan.globalTrackVersion !== undefined ? { globalTrackVersion: plan.globalTrackVersion } : {}),
           key: manifestKey,
           title: plan.title,
           totalBlockCount: plan.blocks.length,
